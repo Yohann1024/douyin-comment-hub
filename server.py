@@ -247,19 +247,21 @@ def keepalive_once():
             pass
 
 
+def registered_accounts():
+    # 扫码开始时就会创建目录，只有成功读取过账号资料的记录才算已添加。
+    known = {r["key"]: r for r in q("SELECT * FROM accounts WHERE open_id <> '' OR status = 'ok'")}
+    return [known[k] for k in list_account_keys() if k in known]
+
+
 def accounts_view():
-    known = {r["key"]: r for r in q("SELECT * FROM accounts")}
     pend = {r["account"]: r["n"] for r in q(
         "SELECT account, COUNT(*) n FROM comments WHERE is_own=0 AND handled=0 AND owner_replied=0 GROUP BY account")}
-    out = []
-    for k in list_account_keys():
-        r = known.get(k) or {"key": k, "status": "unknown"}
-        if r.get("status") == "pending_login" and k not in LOGIN:
-            continue  # 扫码没完成的空目录不显示
-        r["pending"] = pend.get(k, 0)
-        r["sync"] = SYNC_STATE.get(k)
-        out.append(r)
-    return out
+    accounts = registered_accounts()
+    for account in accounts:
+        key = account["key"]
+        account["pending"] = pend.get(key, 0)
+        account["sync"] = SYNC_STATE.get(key)
+    return accounts
 
 
 # ---------------------------------------------------------------- 登录（网页扫码）
@@ -489,9 +491,12 @@ def upsert_comment(key, owner, wid, c):
     return 0 if existed else 1
 
 
-def start_sync(keys, full=False):
+def start_sync(keys=None, full=False):
+    eligible = [r["key"] for r in registered_accounts() if r["status"] != "need_login"]
+    if keys is not None:
+        eligible = [key for key in eligible if key in keys]
     started = []
-    for k in keys:
+    for k in eligible:
         if (SYNC_STATE.get(k) or {}).get("running"):
             continue
         _set(k, running=True, step="排队", done=0, total=0, error=None)
@@ -1578,9 +1583,7 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/publish/retry":
                 return self._send(200, publish_retry(b))
             if u.path == "/api/sync":
-                keys = b.get("accounts") or [a for a in list_account_keys()]
-                keys = [k for k in keys if k in list_account_keys()]
-                return self._send(200, {"started": start_sync(keys, bool(b.get("full")))})
+                return self._send(200, {"started": start_sync(b.get("accounts") or None, bool(b.get("full")))})
             if u.path == "/api/login/start":
                 return self._send(200, login_start(b.get("key")))
             if u.path == "/api/login/complete":
@@ -1639,8 +1642,7 @@ def main():
     def auto_sync():  # 定时增量同步，只拉评论数有变化的作品
         while AUTO_SYNC_MIN > 0:
             time.sleep(AUTO_SYNC_MIN * 60)
-            keys = [r["key"] for r in q("SELECT key FROM accounts WHERE status<>'need_login'")]
-            start_sync([k for k in keys if k in list_account_keys()])
+            start_sync()
     threading.Thread(target=auto_sync, daemon=True).start()
 
     def keepalive():  # 每 10 分钟检查令牌，快到期就提前续期；和自动同步无关
